@@ -22,7 +22,7 @@
  * and writes and for printing any POST request body to the
  * console for educational purposes.
  */
-void handle_client_connection(int clientfd, const server_config *cfg);
+void handle_client_connection(int clientfd, const server_config_srvr *cfg);
 
 #endif /* SRVR_ROUTER_H */
 

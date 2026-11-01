@@ -27,7 +27,7 @@ static void handle_sigint(int sig) {
 }
 
 int main(void) {
-  server_config cfg;
+  server_config_srvr cfg;
   if (load_server_config("config/server.conf", &cfg) == -1) {
     log_warn("Failed to load config file, using defaults");
   }

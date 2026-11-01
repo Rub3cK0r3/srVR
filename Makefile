@@ -2,7 +2,7 @@
 CC      := gcc
 TARGET  := bin/srVR
 SRCS    := src/main.c src/server.c src/http.c src/router.c src/ev.c
-INCLUDES:= -Iinclude
+INCLUDES:= -Iinclude -Iinclude/net -Iinclude/event_loop
 
 # Debug flags: extra warnings and debug symbols.
 CFLAGS_DEBUG   := -std=c11 -Wall -Wextra -pedantic -g $(INCLUDES)

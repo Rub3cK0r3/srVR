@@ -25,11 +25,11 @@
  * For this project we keep it simple: just the TCP port and the
  * document root used by the static file server.
  */
-typedef struct server_config {
+typedef struct server_config_srvr_s {
   int port;
   char document_root[512];
   int use_epoll; /* non‑zero when the optional epoll loop is enabled */
-} server_config;
+} server_config_srvr;
 
 /* Example server config file - server.conf ..: 
 * port=8080 
@@ -46,7 +46,7 @@ typedef struct server_config {
  *
  * Returns 0 on success, -1 on parse error.
  */
-int load_server_config(const char *path, server_config *cfg);
+int load_server_config(const char *path, server_config_srvr *cfg);
 
 /*
  * Create, bind and listen on a TCP socket according to the
@@ -55,21 +55,21 @@ int load_server_config(const char *path, server_config *cfg);
  *
  * Returns a non‑negative file descriptor on success, -1 on error.
  */
-int server_listen(const server_config *cfg);
+int server_listen(const server_config_srvr *cfg);
 
 /*
  * Blocking accept loop that creates a worker thread per connection.
  * This keeps the concurrency model simple while still allowing
  * multiple clients to be served in parallel.
  */
-void server_run_threaded(int serverfd, const server_config *cfg);
+void server_run_threaded(int serverfd, const server_config_srvr *cfg);
 
 /*
  * Optional epoll‑based event loop. When enabled from configuration,
  * the server uses non‑blocking sockets and an event‑driven design
  * instead of one thread per connection.
  */
-void server_run_epoll(int serverfd, const server_config *cfg);
+void server_run_epoll(int serverfd, const server_config_srvr *cfg);
 
 /*
  * Graceful shutdown flag manipulated by the SIGINT handler.

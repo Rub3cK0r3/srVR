@@ -86,7 +86,7 @@ static int ci_equal(const char *a, const char *b) {
 * @note Header parsing stops when an empty line is encountered or when
 *       HTTP_MAX_HEADERS is reached.
 */
-int http_parse_request(char *buffer, size_t length, http_request *req) {
+int http_parse_request(char *buffer, size_t length, http_request_srvr *req) {
   // The memset() function fills the first n bytes of the memory area
   // pointed to by s with the constant byte c.
   memset(req, 0, sizeof(*req));
@@ -146,7 +146,7 @@ int http_parse_request(char *buffer, size_t length, http_request *req) {
       trim(name);
       trim(value);
 
-      http_header *h = &req->headers[req->header_count++];
+      http_header_srvr *h = &req->headers[req->header_count++];
       // stpcpy() - strcpy()
       // These functions copy the string pointed to by src, into a
       // string at the buffer pointed to by dst.  The programmer is
@@ -187,7 +187,7 @@ int http_parse_request(char *buffer, size_t length, http_request *req) {
 * @note The returned pointer refers to internal storage within the request
 *       structure and must not be modified or freed.
 */
-const char *http_get_header(const http_request *req, const char *name) {
+const char *http_get_header(const http_request_srvr *req, const char *name) {
   for (size_t i = 0; i < req->header_count; ++i) {
     if (ci_equal(req->headers[i].name, name)) {
       return req->headers[i].value;

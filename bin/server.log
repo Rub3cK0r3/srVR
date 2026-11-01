@@ -1,4 +1,0 @@
-[2026-10-28 16:08:01] INFO: Listening on port 8080, root=./www
-[2026-10-28 16:08:03] INFO: Accepted client fd=5
-[2026-10-28 16:08:03] INFO: Request: GET / HTTP/1.1
-[2026-10-28 16:08:05] INFO: Listening on port 8080, root=./www

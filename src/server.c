@@ -15,7 +15,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -28,40 +27,16 @@
 #include "../include/net/server.h"
 #include "../include/event_loop/ev.h"
 
-/**
-* @brief Global flag indicating whether the server should continue running.
-*
-* This variable is typically modified by signal handlers (e.g., SIGINT)
-* to gracefully stop the server loop.
-*
-* @note Declared as volatile sig_atomic_t to ensure safe access in
-*       asynchronous signal contexts.
-*/
 extern volatile sig_atomic_t srvr_running;
 
 static const char *LOG_PATH = "bin/server.log";
 
-/**
-* @brief Write a formatted log message with a severity level.
-*
-* Opens the log file, prepends a timestamp and severity level, and writes
-* the formatted message. Each log entry is written on a new line.
-*
-* @param level String representing the log level (e.g., "INFO", "ERROR").
-* @param fmt printf-style format string.
-* @param ap Variable argument list corresponding to the format string.
-*
-* @note The log file is opened and closed on each call.
-* @note If the file cannot be opened, the function silently returns.
-* @note Not safe for use in signal handlers due to use of stdio and time functions.
-*/
 static void log_with_level(const char *level, const char *fmt, va_list ap) {
-  FILE *fp = fopen(LOG_PATH, "a");
-  if (!fp) {
-    return;
-  }
+    FILE *fp = fopen(LOG_PATH, "a");
+    if (!fp) {
+        return;
+    }
 
-  // We get the localtime_r right now to be able to print it in logs
   time_t now = time(NULL);
   struct tm tm_now;
   localtime_r(&now, &tm_now);
@@ -149,7 +124,7 @@ void log_error(const char *fmt, ...) {
 * @note Parsing is simple and does not handle whitespace trimming or
 *       malformed input robustly.
 */
-int load_server_config(const char *path, server_config *cfg) {
+int load_server_config(const char *path, server_config_srvr *cfg) {
   // Load server_config from included data config file.. (include)
   cfg->port = SRVR_DEFAULT_PORT;
   strncpy(cfg->document_root, SRVR_DEFAULT_ROOT, sizeof(cfg->document_root));
@@ -215,7 +190,7 @@ int load_server_config(const char *path, server_config *cfg) {
 * @note The socket listens on all available network interfaces.
 * @note The backlog is set to SOMAXCONN for maximum queue capacity.
 */
-int server_listen(const server_config *cfg) {
+int server_listen(const server_config_srvr *cfg) {
   int serverfd = socket(AF_INET, SOCK_STREAM, 0);
   if (serverfd == -1) {
     perror("socket");
@@ -269,10 +244,10 @@ int server_listen(const server_config *cfg) {
 * Contains the client socket file descriptor and a copy of the
 * server configuration needed to handle the connection.
 */
-typedef struct client_thread_args {
+typedef struct client_thread_args_srvr_s {
   int clientfd;
-  server_config cfg;
-} client_thread_args;
+    server_config_srvr cfg;
+} client_thread_args_srvr;
 
 /**
 * @brief Entry point for handling a client connection in a separate thread.
@@ -290,7 +265,7 @@ typedef struct client_thread_args {
 * @note Not safe to reuse the argument after passing it to this function.
 */
 static void *client_thread_main(void *arg) {
-  client_thread_args *cta = (client_thread_args *)arg;
+    client_thread_args_srvr *cta = (client_thread_args_srvr *)arg;
   log_info("Accepted client fd=%d", cta->clientfd);
   handle_client_connection(cta->clientfd, &cta->cfg);
   close(cta->clientfd);
@@ -324,7 +299,7 @@ static void *client_thread_main(void *arg) {
 * @note The server loop runs until the global srvr_running flag is cleared.
 * @note The listening socket is closed before the function returns.
 */
-void server_run_threaded(int serverfd, const server_config *cfg) {
+void server_run_threaded(int serverfd, const server_config_srvr *cfg) {
   struct sockaddr_in clientaddr;
   socklen_t client_len = sizeof(clientaddr);
 
@@ -369,7 +344,7 @@ void server_run_threaded(int serverfd, const server_config *cfg) {
             continue;
         }
         
-        client_thread_args *cta = malloc(sizeof(*cta));
+        client_thread_args_srvr *cta = malloc(sizeof(*cta));
         if (!cta) 
         {
           log_error("Out of memory for client_thread_args");
@@ -399,559 +374,307 @@ void server_run_threaded(int serverfd, const server_config *cfg) {
   close(serverfd);
 }
 
-/**
-* @brief Set a file descriptor to non-blocking mode.
-*
-* Retrieves the current file status flags for the given file descriptor
-* and adds the O_NONBLOCK flag, enabling non-blocking I/O operations.
-*
-* @param fd File descriptor to modify.
-*
-* @return 0 on success, -1 on failure.
-*
-* @note On failure, errno is set by fcntl().
-* @note This function preserves existing file status flags.
-*/
-static int make_nonblocking(int fd) {
-  int flags = fcntl(fd, F_GETFL, 0);
-  if (flags == -1) 
-  {
-    return -1;
-  }
-  if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) == -1) 
-  {
-    return -1;
-  }
-  return 0;
-}
-
-/** TODO: This implementation is demo yet.
-* TODO: implementation using the wrapper.
-* @brief Event-driven server loop using epoll.
-*
-* Creates an epoll instance and registers the listening socket to
-* receive incoming connection events. Accepts new clients in a
-* non-blocking loop and registers them with epoll for I/O readiness
-* notifications.
-*
-* Remember: An event can be defined as "a significant change in state". 
-* For example, when a consumer purchases a car, the car's state changes 
-* from "for sale" to "sold". 
-* A car dealer's system architecture may treat this state change as an 
-* event whose occurrence can be made known to other applications within 
-* the architecture.
-*
-* Client sockets are handled sequentially once they become readable
-* and are then closed.
-*
-* @param serverfd Listening socket descriptor.
-* @param cfg Pointer to server configuration. (optional)
-*
-* @note Non-blocking sockets are required for correct epoll behavior.
-* @note Uses EPOLLET (edge-triggered mode) for client sockets.
-* @note Designed as a simplified educational event loop, not a
-*       fully stateful production HTTP engine.
-*/
-
-/* @brief Send response data to an epoll client.
- *
- * Attempts to send queued response data to a client using non-blocking write.
- * Updates the write position and marks the client for closure when done.
- *
- * @param client Pointer to the epoll_client structure.
- *
- * @return 0 on success or when send would block, -1 on error.
- */
-static int epoll_send_response(epoll_client *client) {
-    if (!client->response_body || client->response_written >= client->response_size) {
-        /* All data sent; mark for closure. */
-        client->state = EPOLL_CLIENT_CLOSING;
-        return 0;
-    }
-
-    size_t remaining = client->response_size - client->response_written;
-    ssize_t sent = send(client->clientfd,
-                        client->response_body + client->response_written,
-                        remaining, 0);
-    if (sent == -1) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            /* Not ready to write yet; will retry next epoll event. */
-            return 0;
-        }
-        perror("send");
+static int epoll_set_response(epoll_client_srvr *client, const char *status,
+                                                            const char *content_type, const char *body,
+                                                            size_t body_size, size_t content_length) {
+    char header[512];
+    int header_size = snprintf(header, sizeof(header),
+                                                         "HTTP/1.1 %s\r\n"
+                                                         "Content-Type: %s\r\n"
+                                                         "Content-Length: %zu\r\n"
+                                                         "Connection: close\r\n\r\n",
+                                                         status, content_type, content_length);
+    if (header_size < 0 || (size_t)header_size >= sizeof(header) ||
+            body_size > SIZE_MAX - (size_t)header_size) {
         return -1;
     }
 
-    client->response_written += (size_t)sent;
-    if (client->response_written >= client->response_size) {
-        client->state = EPOLL_CLIENT_CLOSING;
+    client->response_body = malloc((size_t)header_size + body_size);
+    if (!client->response_body) {
+        return -1;
     }
+    memcpy(client->response_body, header, (size_t)header_size);
+    if (body_size > 0) {
+        memcpy(client->response_body + header_size, body, body_size);
+    }
+    client->response_size = (size_t)header_size + body_size;
+    client->response_written = 0;
+    client->state = SRVR_EPOLL_CLIENT_WRITING;
     return 0;
 }
 
-/**
- * @brief Handle HTTP request from an epoll client.
- *
- * Parses the received HTTP request, routes it to the appropriate handler,
- * and constructs a response. Stores the response for sending.
- *
- * @param client Pointer to the epoll_client with buffered request.
- * @param cfg    Pointer to server configuration.
- */
-static void epoll_handle_request(epoll_client *client, const server_config *cfg) {
-    /* Parse the HTTP request. */
-    if (http_parse_request(client->buff, (size_t)client->buffer_len, &client->req) == -1) 
-    {
-        /* Send 400 Bad Request. */
-        const char *error_body = "400 Bad Request\r\n";
-        client->response_body = malloc(256);
-        if (!client->response_body) {
-            perror("malloc");
-            client->state = EPOLL_CLIENT_CLOSING;
-            return;
-        }
-        int n = snprintf(client->response_body, 256,
-                         "HTTP/1.1 400 Bad Request\r\n"
-                         "Content-Type: text/plain; charset=utf-8\r\n"
-                         "Content-Length: %zu\r\n"
-                         "Connection: close\r\n"
-                         "\r\n%s",
-                         strlen(error_body), error_body);
-        if (n > 0) 
-        {
-            client->response_size = (size_t)n;
-        } else {
-            free(client->response_body);
-            client->response_body = NULL;
-            client->response_size = 0;
-        }
-        client->state = EPOLL_CLIENT_WRITING;
-        return;
-    }
-
-    log_info("Request: %s %s %s", client->req.method, client->req.path, client->req.version);
-
-    /* For simplicity in this educational version, we'll only support GET/HEAD/POST. */
-    if (strcmp(client->req.method, "GET") == 0 ||
-        strcmp(client->req.method, "HEAD") == 0) 
-    {
-        /* Serve static file. */
-        char resolved[1024];
-        const char *rel = client->req.path;
-        if (strcmp(client->req.path, "/") == 0) {
-            rel = "/index.html";
-        }
-
-        /* Basic security: reject directory traversal. */
-        if (strstr(rel, "..") != NULL) {
-            const char *error_body = "403 Forbidden\r\n";
-            client->response_body = malloc(256);
-            if (!client->response_body) {
-                perror("malloc");
-                client->state = EPOLL_CLIENT_CLOSING;
-                return;
-            }
-            int n = snprintf(client->response_body, 256,
-                             "HTTP/1.1 403 Forbidden\r\n"
-                             "Content-Type: text/plain; charset=utf-8\r\n"
-                             "Content-Length: %zu\r\n"
-                             "Connection: close\r\n"
-                             "\r\n%s",
-                             strlen(error_body), error_body);
-            if (n > 0) {
-                client->response_size = (size_t)n;
-            } else {
-                free(client->response_body);
-                client->response_body = NULL;
-                client->response_size = 0;
-            }
-            client->state = EPOLL_CLIENT_WRITING;
-            return;
-        }
-
-        snprintf(resolved, sizeof(resolved), "%s%s", cfg->document_root, rel);
-
-        struct stat st;
-        if (stat(resolved, &st) == -1 || !S_ISREG(st.st_mode)) {
-            const char *error_body = "404 Not Found\r\n";
-            client->response_body = malloc(256);
-            if (!client->response_body) {
-                perror("malloc");
-                client->state = EPOLL_CLIENT_CLOSING;
-                return;
-            }
-            int n = snprintf(client->response_body, 256,
-                             "HTTP/1.1 404 Not Found\r\n"
-                             "Content-Type: text/plain; charset=utf-8\r\n"
-                             "Content-Length: %zu\r\n"
-                             "Connection: close\r\n"
-                             "\r\n%s",
-                             strlen(error_body), error_body);
-            if (n > 0) {
-                client->response_size = (size_t)n;
-            } else {
-                free(client->response_body);
-                client->response_body = NULL;
-                client->response_size = 0;
-            }
-            client->state = EPOLL_CLIENT_WRITING;
-            return;
-        }
-
-        int filefd = open(resolved, O_RDONLY);
-        if (filefd == -1) {
-            const char *error_body = "500 Internal Server Error\r\n";
-            client->response_body = malloc(256);
-            if (!client->response_body) {
-                perror("malloc");
-                client->state = EPOLL_CLIENT_CLOSING;
-                return;
-            }
-            int n = snprintf(client->response_body, 256,
-                             "HTTP/1.1 500 Internal Server Error\r\n"
-                             "Content-Type: text/plain; charset=utf-8\r\n"
-                             "Content-Length: %zu\r\n"
-                             "Connection: close\r\n"
-                             "\r\n%s",
-                             strlen(error_body), error_body);
-            if (n > 0) {
-                client->response_size = (size_t)n;
-            } else {
-                free(client->response_body);
-                client->response_body = NULL;
-                client->response_size = 0;
-            }
-            client->state = EPOLL_CLIENT_WRITING;
-            return;
-        }
-
-        /* Read entire file into response buffer. */
-        off_t total_size = st.st_size;
-        size_t header_size = 256;
-        size_t total_response_size = header_size + (size_t)total_size;
-
-        client->response_body = malloc(total_response_size);
-        if (!client->response_body) {
-            perror("malloc");
-            close(filefd);
-            client->state = EPOLL_CLIENT_CLOSING;
-            return;
-        }
-
-        /* Build HTTP response headers. */
-        int header_len = snprintf(client->response_body, header_size,
-                                  "HTTP/1.1 200 OK\r\n"
-                                  "Content-Type: text/html\r\n"
-                                  "Content-Length: %zu\r\n"
-                                  "Connection: close\r\n"
-                                  "\r\n",
-                                  (size_t)total_size);
-        if (header_len < 0 || (size_t)header_len >= header_size) {
-            free(client->response_body);
-            close(filefd);
-            client->state = EPOLL_CLIENT_CLOSING;
-            return;
-        }
-
-        /* For educational purposes, limit file size to avoid huge allocations. */
-        if (total_size > 1048576) { /* 1 MB limit */
-            snprintf(client->response_body + header_len, 
-                     header_size - (size_t)header_len,
-                     "File too large");
-            client->response_size = (size_t)header_len + 17;
-        } else if (strcmp(client->req.method, "HEAD") == 0) {
-            client->response_size = (size_t)header_len;
-        } else {
-            ssize_t read_bytes = read(filefd, 
-                                       client->response_body + header_len,
-                                       (size_t)total_size);
-            if (read_bytes > 0) {
-                client->response_size = (size_t)header_len + (size_t)read_bytes;
-            } else {
-                client->response_size = (size_t)header_len;
-            }
-        }
-
-        close(filefd);
-        client->state = EPOLL_CLIENT_WRITING;
-        return;
-    } else if (strcmp(client->req.method, "POST") == 0) {
-        /* For POST, serve the requested file but also log the body. */
-        if (client->req.body && client->req.body_length > 0) {
-            log_info("POST body: %.*s", (int)client->req.body_length, client->req.body);
-        }
-        /* Fall through to serve file like GET. */
-        const char *response_body = "POST received.";
-        client->response_body = malloc(256);
-        if (!client->response_body) {
-            perror("malloc");
-            client->state = EPOLL_CLIENT_CLOSING;
-            return;
-        }
-        int n = snprintf(client->response_body, 256,
-                         "HTTP/1.1 200 OK\r\n"
-                         "Content-Type: text/plain; charset=utf-8\r\n"
-                         "Content-Length: %zu\r\n"
-                         "Connection: close\r\n"
-                         "\r\n%s",
-                         strlen(response_body), response_body);
-        if (n > 0) {
-            client->response_size = (size_t)n;
-        } else {
-            free(client->response_body);
-            client->response_body = NULL;
-            client->response_size = 0;
-        }
-        client->state = EPOLL_CLIENT_WRITING;
-        return;
-    } else {
-        /* Unsupported method. */
-        const char *error_body = "405 Method Not Allowed\r\n";
-        client->response_body = malloc(256);
-        if (!client->response_body) {
-            perror("malloc");
-            client->state = EPOLL_CLIENT_CLOSING;
-            return;
-        }
-        int n = snprintf(client->response_body, 256,
-                         "HTTP/1.1 405 Method Not Allowed\r\n"
-                         "Content-Type: text/plain; charset=utf-8\r\n"
-                         "Content-Length: %zu\r\n"
-                         "Connection: close\r\n"
-                         "\r\n%s",
-                         strlen(error_body), error_body);
-        if (n > 0) {
-            client->response_size = (size_t)n;
-        } else {
-            free(client->response_body);
-            client->response_body = NULL;
-            client->response_size = 0;
-        }
-        client->state = EPOLL_CLIENT_WRITING;
-        return;
+static void epoll_set_error_response(epoll_client_srvr *client, int status,
+                                                                         const char *reason) {
+    char body[128];
+    int body_size = snprintf(body, sizeof(body), "%d %s\r\n", status, reason);
+    char status_line[64];
+    int status_size = snprintf(status_line, sizeof(status_line), "%d %s", status,
+                                                         reason);
+    if (body_size < 0 || (size_t)body_size >= sizeof(body) || status_size < 0 ||
+            (size_t)status_size >= sizeof(status_line) ||
+            epoll_set_response(client, status_line, "text/plain; charset=utf-8", body,
+                                                 (size_t)body_size, (size_t)body_size) == -1) {
+        client->state = SRVR_EPOLL_CLIENT_CLOSING;
     }
 }
 
-/**
- * @brief Event-driven server loop using epoll.
- *
- * Creates an epoll instance and registers the listening socket to
- * receive incoming connection events. Accepts new clients in a
- * non-blocking loop and registers them with epoll for I/O readiness
- * notifications.
- *
- * Client state transitions:
- *   READING  → Client is receiving HTTP request data
- *   WRITING  → Client is sending HTTP response data
- *   CLOSING  → Client connection is being closed
- *
- * The event loop processes up to MAX_EVENTS per iteration:
- *   - New connections: Accept and register with epoll for reading
- *   - Readable events:  Read HTTP request data; parse and handle when complete
- *   - Writable events:  Send HTTP response data
- *   - Error events:     Close connection and clean up
- *
- * @param serverfd Listening socket descriptor.
- * @param cfg Pointer to server configuration.
- *
- * @note Non-blocking sockets are required for correct epoll behavior.
- * @note Uses EPOLLET (edge-triggered mode) for client sockets.
- * @note Implements a state machine for each client connection.
- * @note Flow: READ → PARSE → ROUTE → WRITE → CLOSE
- */
-void server_run_epoll(int serverfd, const server_config *cfg) {
-    if (make_nonblocking(serverfd) == -1) 
-    {
-        perror("fcntl");
+static int epoll_send_response(epoll_client_srvr *client) {
+    while (client->response_written < client->response_size) {
+        ssize_t sent = send(client->clientfd,
+                                                client->response_body + client->response_written,
+                                                client->response_size - client->response_written, 0);
+        if (sent == -1) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return 0;
+            }
+            return -1;
+    }
+        if (sent == 0) {
+            return -1;
+        }
+        client->response_written += (size_t)sent;
+    }
+
+    client->state = SRVR_EPOLL_CLIENT_CLOSING;
+    return 0;
+}
+
+static void epoll_serve_file(epoll_client_srvr *client,
+                                                            const server_config_srvr *cfg) {
+    const char *path = client->req.path;
+    if (strcmp(path, "/") == 0) {
+        path = "/index.html";
+    }
+    if (strstr(path, "..")) {
+        epoll_set_error_response(client, 403, "Forbidden");
+        return;
+    }
+
+    char resolved[1024];
+    int path_size = snprintf(resolved, sizeof(resolved), "%s%s",
+                                                     cfg->document_root, path);
+    if (path_size < 0 || (size_t)path_size >= sizeof(resolved)) {
+        epoll_set_error_response(client, 404, "Not Found");
+        return;
+    }
+
+    struct stat file_info;
+    if (stat(resolved, &file_info) == -1 || !S_ISREG(file_info.st_mode)) {
+        epoll_set_error_response(client, 404, "Not Found");
+        return;
+    }
+    if (file_info.st_size < 0 || file_info.st_size > 1048576) {
+        epoll_set_error_response(client, 413, "Payload Too Large");
+        return;
+    }
+
+    int filefd = open(resolved, O_RDONLY);
+    if (filefd == -1) {
+        epoll_set_error_response(client, 500, "Internal Server Error");
+        return;
+    }
+
+    size_t content_length = (size_t)file_info.st_size;
+    size_t body_size = 0;
+    char *body = NULL;
+    if (strcmp(client->req.method, "HEAD") != 0 && content_length > 0) {
+        body = malloc(content_length);
+        if (!body) {
+            close(filefd);
+            epoll_set_error_response(client, 500, "Internal Server Error");
+            return;
+        }
+        while (body_size < content_length) {
+            ssize_t bytes = read(filefd, body + body_size, content_length - body_size);
+            if (bytes < 0 && errno == EINTR) {
+                continue;
+            }
+            if (bytes <= 0) {
+                break;
+            }
+            body_size += (size_t)bytes;
+        }
+        content_length = body_size;
+    }
+    close(filefd);
+
+    if (epoll_set_response(client, "200 OK", get_mime_type(resolved), body,
+                                                 body_size, content_length) == -1) {
+        client->state = SRVR_EPOLL_CLIENT_CLOSING;
+    }
+    free(body);
+}
+
+static void epoll_handle_request(epoll_client_srvr *client,
+                                                                         const server_config_srvr *cfg) {
+    if (http_parse_request(client->buff, (size_t)client->buffer_len,
+                                                 &client->req) == -1) {
+        epoll_set_error_response(client, 400, "Bad Request");
+        return;
+    }
+
+    log_info("Request: %s %s %s", client->req.method, client->req.path,
+                     client->req.version);
+    if (strcmp(client->req.method, "GET") == 0 ||
+            strcmp(client->req.method, "HEAD") == 0) {
+        epoll_serve_file(client, cfg);
+    } else if (strcmp(client->req.method, "POST") == 0) {
+        if (client->req.body && client->req.body_length > 0) {
+            log_info("POST body: %.*s", (int)client->req.body_length,
+                             client->req.body);
+        }
+        static const char body[] = "POST received.";
+        if (epoll_set_response(client, "200 OK", "text/plain; charset=utf-8",
+                                                     body, sizeof(body) - 1, sizeof(body) - 1) == -1) {
+            client->state = SRVR_EPOLL_CLIENT_CLOSING;
+        }
+    } else {
+        epoll_set_error_response(client, 405, "Method Not Allowed");
+    }
+}
+
+static void epoll_accept_clients(ev_loop_srvr *loop, int serverfd) {
+    while (srvr_running) {
+        struct sockaddr_in clientaddr;
+        socklen_t client_len = sizeof(clientaddr);
+        int clientfd = accept(serverfd, (struct sockaddr *)&clientaddr, &client_len);
+        if (clientfd == -1) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                perror("accept");
+            }
+            return;
+    }
+
+        if (ev_set_nonblocking(clientfd) == -1) {
+            close(clientfd);
+            continue;
+        }
+        epoll_client_srvr *client = calloc(1, sizeof(*client));
+        if (!client) {
+            close(clientfd);
+            continue;
+        }
+        client->clientfd = clientfd;
+        client->state = SRVR_EPOLL_CLIENT_READING;
+        if (ev_loop_add(loop, clientfd, EPOLLIN | EPOLLET, client) == -1) {
+            close(clientfd);
+            free(client);
+            continue;
+        }
+        log_info("Accepted client fd=%d", clientfd);
+    }
+}
+
+static void epoll_read_client(epoll_client_srvr *client,
+                                                                            const server_config_srvr *cfg) {
+    for (;;) {
+        size_t available = sizeof(client->buff) - (size_t)client->buffer_len - 1;
+        if (available == 0) {
+            log_warn("Request buffer overflow on fd=%d", client->clientfd);
+            client->state = SRVR_EPOLL_CLIENT_CLOSING;
+            return;
+    }
+
+        ssize_t bytes = read(client->clientfd,
+                                                 client->buff + client->buffer_len, available);
+        if (bytes < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return;
+            }
+            client->state = SRVR_EPOLL_CLIENT_CLOSING;
+            return;
+        }
+        if (bytes == 0) {
+            client->state = SRVR_EPOLL_CLIENT_CLOSING;
+            return;
+        }
+
+        client->buffer_len += (int)bytes;
+        client->buff[client->buffer_len] = '\0';
+        if (is_http_request_complete(client->buff,
+                                                                 (size_t)client->buffer_len)) {
+            epoll_handle_request(client, cfg);
+            client->request_parsed = 1;
+            return;
+        }
+    }
+}
+
+static void epoll_close_client(ev_loop_srvr *loop,
+                                                             epoll_client_srvr *client) {
+    if (ev_loop_remove(loop, client->clientfd) == -1 && errno != ENOENT) {
+        perror("epoll_ctl DEL");
+    }
+    free(client->response_body);
+    close(client->clientfd);
+    free(client);
+}
+
+static void epoll_handle_client_event(ev_loop_srvr *loop,
+                                                                            const ev_event_srvr *event,
+                                                                            const server_config_srvr *cfg) {
+    epoll_client_srvr *client = event->data;
+    if (event->events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {
+        client->state = SRVR_EPOLL_CLIENT_CLOSING;
+    } else if (client->state == SRVR_EPOLL_CLIENT_READING &&
+                         (event->events & EPOLLIN)) {
+        epoll_read_client(client, cfg);
+    } else if (client->state == SRVR_EPOLL_CLIENT_WRITING &&
+                         (event->events & EPOLLOUT) && epoll_send_response(client) == -1) {
+        client->state = SRVR_EPOLL_CLIENT_CLOSING;
+    }
+
+    if (client->state == SRVR_EPOLL_CLIENT_WRITING &&
+            ev_loop_modify(loop, client->clientfd, EPOLLOUT | EPOLLET, client) == -1) {
+        client->state = SRVR_EPOLL_CLIENT_CLOSING;
+    }
+    if (client->state == SRVR_EPOLL_CLIENT_CLOSING) {
+        epoll_close_client(loop, client);
+    }
+}
+
+void server_run_epoll(int serverfd, const server_config_srvr *cfg) {
+    ev_loop_srvr loop;
+    if (ev_set_nonblocking(serverfd) == -1 || ev_loop_init(&loop) == -1) {
+        perror("initialize epoll");
+        close(serverfd);
+        return;
+    }
+    if (ev_loop_add(&loop, serverfd, EPOLLIN, NULL) == -1) {
+        perror("register listening socket");
+        ev_loop_close(&loop);
         close(serverfd);
         return;
     }
 
-    int epfd = epoll_create1(0);
-    if (epfd == -1) 
-    {
-        perror("epoll_create1");
-        close(serverfd);
-        return;
-    }
-
-    struct epoll_event ev;
-    ev.events = EPOLLIN;
-    ev.data.fd = serverfd;
-
-    if (epoll_ctl(epfd, EPOLL_CTL_ADD, serverfd, &ev) == -1) 
-    {
-        perror("epoll_ctl");
-        close(epfd);
-        close(serverfd);
-        return;
-    }
-
-    const int MAX_EVENTS = 64;
-    struct epoll_event events[MAX_EVENTS];
-
-    // We continue using the srvr_running flag to control the server loop, allowing for graceful shutdown on signals.
-    // Now we start the main epoll event loop, which will handle incoming connections and client I/O events.
-    while (srvr_running) 
-    {
-        // Firstly we wait for events on the epoll instance. The timeout is set to 1000 ms to allow periodic checks of the srvr_running flag.
-        int n = epoll_wait(epfd, events, MAX_EVENTS, 1000);
-        if (n == -1) 
-        {
-            if (errno == EINTR) 
-            {
+    while (srvr_running) {
+        int event_count = ev_loop_wait(&loop, 1000);
+        if (event_count == -1) {
+            if (errno == EINTR) {
                 continue;
             }
             perror("epoll_wait");
             break;
         }
-
-        // Process each event returned by epoll_wait, as it is a standard procedure.
-        for (int i = 0; i < n; ++i) {
-            if (events[i].data.fd == serverfd) {
-                while (srvr_running) {
-                    struct sockaddr_in clientaddr;
-                    socklen_t len = sizeof(clientaddr);
-
-                    int clientfd = accept(serverfd, (struct sockaddr *)&clientaddr, &len);
-                    if (clientfd == -1) 
-                    {
-                        if (errno == EAGAIN || errno == EWOULDBLOCK) 
-                        {
-                            break;
-                        }
-                        perror("accept");
-                        break;
-                    }
-
-                    if (make_nonblocking(clientfd) == -1) 
-                    {
-                        close(clientfd);
-                        continue;
-                    }
-
-                    epoll_client *client = malloc(sizeof(epoll_client));
-                    if (!client) 
-                    {
-                        perror("malloc");
-                        close(clientfd);
-                        continue;
-                    }
-
-                    // We initialize the client structure to prepare it for handling the connection.
-                    client->clientfd = clientfd;
-                    client->buffer_len = 0;
-                    client->state = EPOLL_CLIENT_READING;
-                    client->request_parsed = 0;
-                    client->response_body = NULL;
-                    client->response_size = 0;
-                    client->response_written = 0;
-                    memset(&client->req, 0, sizeof(client->req));
-
-                    // We register the new client socket with epoll to monitor for incoming data (EPOLLIN) and use edge-triggered mode (EPOLLET).
-                    struct epoll_event cev;
-                    cev.events = EPOLLIN | EPOLLET;
-                    cev.data.ptr = client;
-
-                    if (epoll_ctl(epfd, EPOLL_CTL_ADD, clientfd, &cev) == -1) 
-                    {
-                        perror("epoll_ctl ADD client");
-                        close(clientfd);
-                        free(client);
-                        continue;
-                    }
-                    log_info("Accepted client fd=%d", clientfd);
-                }
-            }
-            // Now we handle events for existing client connections. We check for errors, readability, and writability, and manage the client's state accordingly.
-            else {
-                epoll_client *client = (epoll_client *)events[i].data.ptr;
-                int clientfd = client->clientfd;
-
-                // Firstly, we handle readable events. If the client is in the READING state, we attempt to read 
-                // data into the buffer until we either fill it, encounter an error, or determine that the HTTP request is complete.
-                if ((events[i].events & EPOLLIN) && client->state == EPOLL_CLIENT_READING) {
-                    for (;;) {
-                        size_t available = sizeof(client->buff) - (size_t)client->buffer_len;
-                        if (available == 0) {
-                            log_warn("Request buffer overflow on fd=%d", clientfd);
-                            client->state = EPOLL_CLIENT_CLOSING;
-                            break;
-                        }
-
-                        ssize_t bytes = read(clientfd, client->buff + client->buffer_len, available);
-                        if (bytes == -1) {
-                            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                                break;
-                            }
-                            perror("read");
-                            client->state = EPOLL_CLIENT_CLOSING;
-                            break;
-                        }
-                        if (bytes == 0) {
-                            client->state = EPOLL_CLIENT_CLOSING;
-                            break;
-                        }
-
-                        client->buffer_len += (int)bytes;
-                        if (is_http_request_complete(client->buff, (size_t)client->buffer_len)) {
-                            epoll_handle_request(client, cfg);
-                            client->request_parsed = 1;
-                            break;
-                        }
-                    }
-
-                    // We check if the client has transitioned to the WRITING state after handling the request. 
-                    // If so, we modify the epoll event to monitor for writability (EPOLLOUT) instead of readability.
-                    if (client->state == EPOLL_CLIENT_WRITING) {
-                        struct epoll_event cev = { .events = EPOLLOUT | EPOLLET, .data.ptr = client };
-                        if (epoll_ctl(epfd, EPOLL_CTL_MOD, clientfd, &cev) == -1) {
-                            perror("epoll_ctl MOD to EPOLLOUT");
-                            client->state = EPOLL_CLIENT_CLOSING;
-                        } else {
-                            continue;
-                        }
-                    }
-                }
-
-                // We handle error events. If the kernel indicates an error or hang-up on the 
-                // socket, we transition the client to the CLOSING state for cleanup.
-                if (events[i].events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {
-                    client->state = EPOLL_CLIENT_CLOSING;
-                }
-
-                // Next, we handle writable events. If the client is in 
-                // the WRITING state, we attempt to send the queued response data.
-                if ((events[i].events & EPOLLOUT) && client->state == EPOLL_CLIENT_WRITING) {
-                    if (epoll_send_response(client) == -1) {
-                        client->state = EPOLL_CLIENT_CLOSING;
-                    }
-
-                    if (client->state == EPOLL_CLIENT_WRITING) {
-                        struct epoll_event cev = { .events = EPOLLOUT | EPOLLET, .data.ptr = client };
-                        if (epoll_ctl(epfd, EPOLL_CTL_MOD, clientfd, &cev) == -1) {
-                            perror("epoll_ctl MOD");
-                            client->state = EPOLL_CLIENT_CLOSING;
-                        }
-                    }
-                }
-
-                // Finally, we check if the client is in the CLOSING state. 
-                // If so, we remove it from the epoll instance, free any allocated 
-                // resources, and close the socket.
-                if (client->state == EPOLL_CLIENT_CLOSING) {
-                    if (epoll_ctl(epfd, EPOLL_CTL_DEL, clientfd, NULL) == -1) {
-                        perror("epoll_ctl DEL");
-                    }
-                    if (client->response_body) {
-                        free(client->response_body);
-                    }
-                    close(clientfd);
-                    free(client);
-                }
+        for (int i = 0; i < event_count; ++i) {
+            const ev_event_srvr *event = ev_loop_event(&loop, i);
+            if (event->data == NULL) {
+                epoll_accept_clients(&loop, serverfd);
+            } else {
+                epoll_handle_client_event(&loop, event, cfg);
             }
         }
     }
-    close(epfd);
+
+    ev_loop_close(&loop);
     close(serverfd);
 }

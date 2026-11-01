@@ -189,7 +189,7 @@ static void send_simple_response(int fd, int status,
 * @note Uses stat() to validate file existence and type.
 * @note Uses sendfile() for zero-copy file transmission when possible.
 */
-static void serve_static_file(int fd, const server_config *cfg,
+static void serve_static_file(int fd, const server_config_srvr *cfg,
                               const char *path) {
   char resolved[1024];
   const char *rel = path;
@@ -277,7 +277,7 @@ static void serve_static_file(int fd, const server_config *cfg,
 *       optional extra body read for POST requests.
 * @note POST body handling is demonstration-only and not production-safe.
 */
-void handle_client_connection(int clientfd, const server_config *cfg) {
+void handle_client_connection(int clientfd, const server_config_srvr *cfg) {
   char buffer[8192];
   ssize_t n = recv_all(clientfd, buffer, sizeof(buffer) - 1);
   if (n <= 0) {
@@ -285,7 +285,7 @@ void handle_client_connection(int clientfd, const server_config *cfg) {
   }
   buffer[n] = '\0';
 
-  http_request req;
+  http_request_srvr req;
   if (http_parse_request(buffer, (size_t)n, &req) == -1) {
     send_simple_response(clientfd, 400, "Bad Request",
                          "400 Bad Request\r\n",

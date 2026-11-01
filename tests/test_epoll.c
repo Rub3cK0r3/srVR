@@ -102,7 +102,7 @@ static void test_http_parsing(void) {
              "User-Agent: TestClient\r\n"
              "\r\n");
 
-    http_request req;
+    http_request_srvr req;
     if (http_parse_request(buffer, strlen(buffer), &req) == -1) {
         test_fail("HTTP parsing: basic GET", "Parsing failed");
         return;
@@ -167,13 +167,13 @@ static void test_http_parsing(void) {
     }
 }
 
-typedef struct server_thread_context {
+typedef struct server_thread_context_srvr_s {
     int serverfd;
-    const server_config *cfg;
-} server_thread_context;
+    const server_config_srvr *cfg;
+} server_thread_context_srvr;
 
 static void *run_epoll_server(void *arg) {
-    server_thread_context *context = arg;
+    server_thread_context_srvr *context = arg;
     server_run_epoll(context->serverfd, context->cfg);
     return NULL;
 }
@@ -303,7 +303,7 @@ static void test_network_http_request(void) {
     }
 
     char log_path[PATH_MAX];
-    char document_root[sizeof(((server_config *)0)->document_root)];
+    char document_root[sizeof(((server_config_srvr *)0)->document_root)];
     if (snprintf(log_path, sizeof(log_path), "%s/server.log", temp_dir) >=
             (int)sizeof(log_path) ||
         snprintf(document_root, sizeof(document_root), "%s/www", original_cwd) >=
@@ -313,7 +313,7 @@ static void test_network_http_request(void) {
         return;
     }
 
-    server_config cfg;
+    server_config_srvr cfg;
     cfg.port = 0;
     snprintf(cfg.document_root, sizeof(cfg.document_root), "%s", document_root);
     cfg.use_epoll = 1;
@@ -342,7 +342,7 @@ static void test_network_http_request(void) {
         return;
     }
 
-    server_thread_context context = {.serverfd = serverfd, .cfg = &cfg};
+    server_thread_context_srvr context = {.serverfd = serverfd, .cfg = &cfg};
     pthread_t server_thread;
     srvr_running = 1;
     int thread_error = pthread_create(&server_thread, NULL,

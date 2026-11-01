@@ -36,6 +36,14 @@ Set `use_epoll=0` to use the thread-per-connection mode. Press `Ctrl+C` to stop 
 curl -i http://127.0.0.1:8080/
 ```
 
+An alternative CMake build is available:
+
+```sh
+cmake -S . -B build-cmake
+cmake --build build-cmake
+ctest --test-dir build-cmake --output-on-failure
+```
+
 ## Tests
 
 This runs the C parser and live-server tests, then builds and launches the server for additional HTTP smoke tests. The smoke test uses `curl` and `python3`, an ephemeral port, and a temporary working directory; it does not overwrite the project configuration. Run either layer separately with `make test-epoll` or `make test-server`.

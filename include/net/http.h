@@ -17,10 +17,10 @@
 #define HTTP_MAX_VERSION_LEN 16
 #define HTTP_MAX_HEADERS 32
 
-typedef struct http_header {
+typedef struct http_header_srvr_s {
   char name[64];
   char value[256];
-} http_header;
+} http_header_srvr;
 
 /*
 * Example HTTP Header ..:
@@ -36,18 +36,18 @@ typedef struct http_header {
 */
 
 
-typedef struct http_request {
+typedef struct http_request_srvr_s {
   char method[HTTP_MAX_METHOD_LEN];
   char path[HTTP_MAX_PATH_LEN];
   char version[HTTP_MAX_VERSION_LEN];
 
-  http_header headers[HTTP_MAX_HEADERS];
+  http_header_srvr headers[HTTP_MAX_HEADERS];
   size_t header_count;
 
   char *body;
   size_t body_length;
   bool keep_alive; // Added to handle close -> keep-alive 
-} http_request;
+} http_request_srvr;
 
 /*
 * Example HTTP Response ..:
@@ -75,7 +75,7 @@ typedef struct http_request {
  *
  * Returns 0 on success, -1 on parse error.
  */
-int http_parse_request(char *buffer, size_t length, http_request *req);
+int http_parse_request(char *buffer, size_t length, http_request_srvr *req);
 
 /*
  * Convenience helper to look up a header by name. HTTP header
@@ -84,7 +84,7 @@ int http_parse_request(char *buffer, size_t length, http_request *req);
  *
  * Returns a pointer to the header value string, or NULL if not found.
  */
-const char *http_get_header(const http_request *req, const char *name);
+const char *http_get_header(const http_request_srvr *req, const char *name);
 
 /*
  * Deduce a MIME type from a file name or path by looking at

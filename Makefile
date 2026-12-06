@@ -1,7 +1,7 @@
-CC ?= cc
+CXX := g++
 TARGET := bin/srVR
-SOURCES := src/main.c src/server.c src/arena.c
-COMMON_FLAGS := -std=c2x -Wall -Wextra -Werror -pedantic -Iinclude
+SOURCES := src/main.cpp src/server.cpp src/arena.cpp
+COMMON_FLAGS := -std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -pedantic -Iinclude
 DEBUG_FLAGS := $(COMMON_FLAGS) -g -fsanitize=address,undefined
 RELEASE_FLAGS := $(COMMON_FLAGS) -O3 -DNDEBUG
 
@@ -11,11 +11,11 @@ all: debug
 
 debug:
 	mkdir -p bin
-	$(CC) $(DEBUG_FLAGS) $(SOURCES) -o $(TARGET)
+	$(CXX) $(DEBUG_FLAGS) $(SOURCES) -o $(TARGET)
 
 release:
 	mkdir -p bin
-	$(CC) $(RELEASE_FLAGS) $(SOURCES) -o $(TARGET)
+	$(CXX) $(RELEASE_FLAGS) $(SOURCES) -o $(TARGET)
 
 test: debug
 	./tests/smoke.sh

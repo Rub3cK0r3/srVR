@@ -1,14 +1,17 @@
 cmake_minimum_required(VERSION 3.21)
-project(srVR C)
+project(srVR LANGUAGES CXX)
 
-set(CMAKE_C_STANDARD 23)
-set(CMAKE_C_STANDARD_REQUIRED ON)
-set(CMAKE_C_EXTENSIONS OFF)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_executable(srVR
-    src/main.c
-    src/server.c
-    src/arena.c
+    src/main.cpp
+    src/server.cpp
+    src/arena.cpp
 )
 target_include_directories(srVR PRIVATE include)
-target_compile_options(srVR PRIVATE -Wall -Wextra -Werror -pedantic)
+target_compile_options(srVR PRIVATE
+    -Wall -Wextra -Werror -pedantic
+    -fno-exceptions -fno-rtti
+)

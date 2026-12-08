@@ -19,3 +19,6 @@ curl -i http://127.0.0.1:8080/health
 `make` builds in C++20 mode with exceptions and RTTI disabled, warnings-as-errors, and AddressSanitizer/UBSan. `make release` builds with `-O3` and without sanitizers. `make test` runs `wrk` against `/health`, then stops the server with SIGINT and checks for sanitizer reports. The test is skipped when `wrk` is not installed.
 
 The service is Linux-specific and handles one request per connection, closing the connection after its response.
+
+## Usage
+![srVR Live Demo](usage.png)

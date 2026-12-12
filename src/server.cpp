@@ -1,364 +1,170 @@
 #include <arpa/inet.h>
-#include <atomic>
-#include <charconv>
 #include <cerrno>
-#include <cctype>
-#include <cstddef>
-#include <cstdint>
-#include <cstdio>
-#include <cstring>
-#include <list>
-#include <memory>
 #include <new>
-#include <string_view>
-#include <system_error>
-#include <utility>
 
-#include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
-#include "../include/mem/arena.hpp"
+#include "../include/http/http.hpp"
+#include "../include/mem/pool.hpp"
+#include "../include/net/config.hpp"
+#include "../include/net/fd.hpp"
 #include "../include/net/server.hpp"
 
 namespace srvr {
 namespace {
 
-constexpr std::size_t kRequestCapacity = 8192;
-constexpr std::size_t kArenaCapacity = 12288;
-constexpr std::size_t kResponseCapacity = 512;
+constexpr size request_capacity = 8192;
+constexpr size response_capacity = 512;
+constexpr u32 max_connections = 1024;
+constexpr u64 connection_timeout_ms = 10000;
+constexpr int poll_timeout_ms = 1000;
+constexpr u32 listener_index = ~u32(0);
+constexpr u32 signal_index = listener_index - 1;
+constexpr u32 stop_index = listener_index - 2;
 
-class UniqueFd final {
- public:
-  explicit UniqueFd(int fd = -1) noexcept : fd_(fd) {}
-  ~UniqueFd() { reset(); }
+u64 event_data(u32 idx, u32 generation) noexcept {
+  return (static_cast<u64>(generation) << 32) | idx;
+}
 
-  UniqueFd(const UniqueFd&) = delete;
-  UniqueFd& operator=(const UniqueFd&) = delete;
-
-  UniqueFd(UniqueFd&& other) noexcept : fd_(other.release()) {}
-  UniqueFd& operator=(UniqueFd&& other) noexcept {
-    if (this != &other) {
-      reset(other.release());
-    }
-    return *this;
-  }
-
-  int get() const noexcept { return fd_; }
-  int release() noexcept {
-    const int fd = fd_;
-    fd_ = -1;
-    return fd;
-  }
-
-  void reset(int fd = -1) noexcept {
-    if (fd_ >= 0) {
-      const int saved_errno = errno;
-      close(fd_);
-      errno = saved_errno;
-    }
-    fd_ = fd;
-  }
-
- private:
-  int fd_;
-};
-
-struct ServerConfig {
-  int port = kDefaultPort;
-};
-
-struct FileCloser {
-  void operator()(FILE* file) const noexcept {
-    if (file != nullptr) {
-      const int saved_errno = errno;
-      std::fclose(file);
-      errno = saved_errno;
-    }
-  }
-};
-
-bool parse_config_value(std::string_view text, long minimum, long maximum,
-                        long& value) {
-  while (!text.empty() &&
-         std::isspace(static_cast<unsigned char>(text.front())) != 0) {
-    text.remove_prefix(1);
-  }
-  if (!text.empty() && text.front() == '+') {
-    text.remove_prefix(1);
-  }
-  long parsed = 0;
-  const auto result =
-      std::from_chars(text.data(), text.data() + text.size(), parsed, 10);
-  if (text.empty() || result.ec != std::errc{} ||
-      result.ptr != text.data() + text.size() || parsed < minimum ||
-      parsed > maximum) {
+bool monotonic_ms(u64* ms) noexcept {
+  if (ms == nullptr) {
+    errno = EINVAL;
     return false;
   }
-  value = parsed;
+  timespec now{};
+  if (::clock_gettime(CLOCK_MONOTONIC, &now) == -1) {
+    return false;
+  }
+  const u64 sec = static_cast<u64>(now.tv_sec);
+  const u64 msec = static_cast<u64>(now.tv_nsec / 1000000);
+  if (sec > (~u64(0) - msec) / 1000) {
+    errno = EOVERFLOW;
+    return false;
+  }
+  *ms = sec * 1000 + msec;
   return true;
 }
 
-int load_server_config(const char* path, ServerConfig& config) {
-  if (path == nullptr) {
-    errno = EINVAL;
+int srvr_listen(const server_config* config) noexcept {
+  fd sock(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+  if (sock.get() < 0) {
     return -1;
-  }
-  config.port = kDefaultPort;
-  std::unique_ptr<FILE, FileCloser> file(std::fopen(path, "r"));
-  if (!file) {
-    return errno == ENOENT ? 0 : -1;
   }
 
-  char buffer[256];
-  while (std::fgets(buffer, sizeof(buffer), file.get()) != nullptr) {
-    std::string_view line(buffer);
-    if (!line.empty() && line.back() == '\n') {
-      line.remove_suffix(1);
-    }
-    if (line.empty() || line.front() == '#') {
-      continue;
-    }
-    const std::size_t equals = line.find('=');
-    if (equals == std::string_view::npos) {
-      continue;
-    }
-    if (line.substr(0, equals) == "port") {
-      long value = 0;
-      if (!parse_config_value(line.substr(equals + 1), 1, 65535, value)) {
-        errno = EINVAL;
-        return -1;
-      }
-      config.port = static_cast<int>(value);
-    }
-  }
-  if (std::ferror(file.get()) != 0) {
-    return -1;
-  }
-  return std::fclose(file.release()) == 0 ? 0 : -1;
-}
-
-int server_listen(const ServerConfig& config) {
-  UniqueFd fd(socket(AF_INET, SOCK_STREAM, 0));
-  if (fd.get() == -1) {
-    return -1;
-  }
-  const int flags = fcntl(fd.get(), F_GETFL, 0);
-  if (flags == -1 || fcntl(fd.get(), F_SETFL, flags | O_NONBLOCK) == -1) {
-    return -1;
-  }
   int enabled = 1;
-  if (setsockopt(fd.get(), SOL_SOCKET, SO_REUSEADDR, &enabled,
-                 sizeof(enabled)) == -1) {
+  if (::setsockopt(sock.get(), SOL_SOCKET, SO_REUSEADDR, &enabled,
+                   sizeof(enabled)) == -1) {
     return -1;
   }
+
   sockaddr_in address{};
   address.sin_family = AF_INET;
-  address.sin_addr.s_addr = htonl(INADDR_ANY);
-  address.sin_port = htons(static_cast<std::uint16_t>(config.port));
-  if (bind(fd.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) ==
-          -1 ||
-      listen(fd.get(), SOMAXCONN) == -1) {
+  address.sin_addr.s_addr = ::htonl(INADDR_ANY);
+  address.sin_port = ::htons(static_cast<unsigned short>(config->port));
+  if (::bind(sock.get(), reinterpret_cast<sockaddr*>(&address),
+             sizeof(address)) == -1 ||
+      ::listen(sock.get(), SOMAXCONN) == -1) {
     return -1;
   }
-  return fd.release();
-}
-
-enum class ConnectionState {
-  Reading,
-  Writing,
-  Closing,
-};
-
-class Connection final {
- public:
-  explicit Connection(UniqueFd fd) noexcept : fd_(std::move(fd)) {}
-  Connection(const Connection&) = delete;
-  Connection& operator=(const Connection&) = delete;
-  Connection(Connection&&) = delete;
-  Connection& operator=(Connection&&) = delete;
-
-  bool initialize() {
-    if (!arena_.create(kArenaCapacity)) {
-      return false;
-    }
-    request_ = static_cast<char*>(arena_.allocate(kRequestCapacity));
-    return request_ != nullptr;
-  }
-
-  int fd() const noexcept { return fd_.get(); }
-
-  UniqueFd fd_;
-  Arena arena_;
-  char* request_ = nullptr;
-  std::size_t request_size_ = 0;
-  char* response_ = nullptr;
-  std::size_t response_size_ = 0;
-  std::size_t response_sent_ = 0;
-  ConnectionState state_ = ConnectionState::Reading;
-};
-
-bool request_is_complete(std::string_view request) {
-  return request.find("\r\n\r\n") != std::string_view::npos;
-}
-
-int route_request(std::string_view request) {
-  const std::size_t line_end = request.find("\r\n");
-  if (line_end == std::string_view::npos) {
-    return -1;
-  }
-  const std::string_view request_line = request.substr(0, line_end);
-  const std::size_t first_space = request_line.find(' ');
-  if (first_space == std::string_view::npos || first_space == 0) {
-    return -1;
-  }
-  const std::size_t second_space = request_line.find(' ', first_space + 1);
-  if (second_space == std::string_view::npos ||
-      second_space == first_space + 1) {
-    return -1;
-  }
-  return request_line.substr(0, first_space) == "GET" &&
-                 request_line.substr(first_space + 1,
-                                     second_space - first_space - 1) ==
-                     "/health"
-             ? 200
-             : 404;
-}
-
-int prepare_response(Connection& connection) {
-  int status = route_request(
-      std::string_view(connection.request_, connection.request_size_));
-  if (status == -1) {
-    status = 400;
-  }
-  const char* reason =
-      status == 200 ? "OK" : (status == 404 ? "Not Found" : "Bad Request");
-  const char* body = status == 200
-                         ? "{\"status\":\"ok\",\"message\":\"pong\"}"
-                         : "{\"status\":\"not_found\"}";
-  connection.response_ =
-      static_cast<char*>(connection.arena_.allocate(kResponseCapacity));
-  if (connection.response_ == nullptr) {
-    return -1;
-  }
-  const int formatted =
-      std::snprintf(connection.response_, kResponseCapacity,
-                    "HTTP/1.1 %d %s\r\n"
-                    "Content-Type: application/json\r\n"
-                    "Content-Length: %zu\r\n"
-                    "Connection: close\r\n\r\n%s",
-                    status, reason, std::strlen(body), body);
-  if (formatted < 0 ||
-      static_cast<std::size_t>(formatted) >= kResponseCapacity) {
-    return -1;
-  }
-  connection.response_size_ = static_cast<std::size_t>(formatted);
-  connection.response_sent_ = 0;
-  connection.state_ = ConnectionState::Writing;
-  return 0;
-}
-
-int set_nonblocking(int fd) {
-  const int flags = fcntl(fd, F_GETFL, 0);
-  return flags == -1 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+  return sock.release();
 }
 
 }  // namespace
 
-struct Server::Impl final {
-  int initialize(const char* config_path) {
-    if (initialized_) {
+struct Server::Impl {
+  Impl() noexcept : initialized(false), pool{} {
+    pool_init(&pool);
+  }
+
+  ~Impl() noexcept {
+    pool_destroy(&pool);
+  }
+
+  int initialize(const char* config_path) noexcept {
+    if (initialized) {
       errno = EALREADY;
       return -1;
     }
-    if (config_path == nullptr) {
-      errno = EINVAL;
-      return -1;
-    }
-    ServerConfig config;
-    if (load_server_config(config_path, config) == -1) {
-      return -1;
-    }
-    server_fd_.reset(server_listen(config));
-    if (server_fd_.get() == -1) {
+    server_config config{.port = kDefaultPort};
+    if (load_config(config_path, &config) == -1) {
       return -1;
     }
 
-    sigset_t signals;
-    sigemptyset(&signals);
-    sigaddset(&signals, SIGINT);
-    signal_fd_.reset(
-        signalfd(-1, &signals, SFD_NONBLOCK | SFD_CLOEXEC));
-    if (signal_fd_.get() == -1) {
+    fd listener(srvr_listen(&config));
+    if (listener.get() < 0) {
       return -1;
     }
-    stop_fd_.reset(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
-    if (stop_fd_.get() == -1) {
+
+    sigset_t signals{};
+    ::sigemptyset(&signals);
+    ::sigaddset(&signals, SIGINT);
+    ::sigaddset(&signals, SIGTERM);
+    fd signal(::signalfd(-1, &signals, SFD_NONBLOCK | SFD_CLOEXEC));
+    if (signal.get() < 0) {
       return -1;
     }
-    initialized_ = true;
+
+    fd stop(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC));
+    if (stop.get() < 0) {
+      return -1;
+    }
+
+    if (!pool_create(&pool, max_connections, request_capacity,
+                     response_capacity)) {
+      return -1;
+    }
+
+    server_fd.reset(listener.release());
+    signal_fd.reset(signal.release());
+    stop_fd.reset(stop.release());
+    initialized = true;
     return 0;
   }
 
-  int run() {
-    if (!initialized_) {
+  int run() noexcept {
+    if (!initialized) {
       errno = EINVAL;
       return -1;
     }
-    bool expected = false;
-    if (!running_.compare_exchange_strong(expected, true)) {
-      errno = EALREADY;
-      return -1;
-    }
-    const int result = run_epoll();
-    running_.store(false);
-    return result;
-  }
 
-  void stop() noexcept {
-    if (running_.exchange(false) && stop_fd_.get() >= 0) {
-      const std::uint64_t value = 1;
-      const ssize_t result = write(stop_fd_.get(), &value, sizeof(value));
-      (void)result;
-    }
-  }
-
- private:
-  int run_epoll() {
-    epoll_fd_.reset(epoll_create1(EPOLL_CLOEXEC));
-    if (epoll_fd_.get() == -1) {
+    epoll_fd.reset(::epoll_create1(EPOLL_CLOEXEC));
+    if (epoll_fd.get() < 0) {
       return -1;
     }
 
     epoll_event listener_event{};
     listener_event.events = EPOLLIN | EPOLLET;
-    listener_event.data.ptr = &server_fd_;
+    listener_event.data.u64 = event_data(listener_index, 0);
     epoll_event signal_event{};
     signal_event.events = EPOLLIN;
-    signal_event.data.ptr = &signal_fd_;
+    signal_event.data.u64 = event_data(signal_index, 0);
     epoll_event stop_event{};
     stop_event.events = EPOLLIN;
-    stop_event.data.ptr = &stop_fd_;
-    if (epoll_ctl(epoll_fd_.get(), EPOLL_CTL_ADD, server_fd_.get(),
-                  &listener_event) == -1 ||
-        epoll_ctl(epoll_fd_.get(), EPOLL_CTL_ADD, signal_fd_.get(),
-                  &signal_event) == -1 ||
-        epoll_ctl(epoll_fd_.get(), EPOLL_CTL_ADD, stop_fd_.get(),
-                  &stop_event) == -1) {
-      epoll_fd_.reset();
+    stop_event.data.u64 = event_data(stop_index, 0);
+
+    if (::epoll_ctl(epoll_fd.get(), EPOLL_CTL_ADD, server_fd.get(),
+                    &listener_event) == -1 ||
+        ::epoll_ctl(epoll_fd.get(), EPOLL_CTL_ADD, signal_fd.get(),
+                    &signal_event) == -1 ||
+        ::epoll_ctl(epoll_fd.get(), EPOLL_CTL_ADD, stop_fd.get(),
+                    &stop_event) == -1) {
+      epoll_fd.reset();
       return -1;
     }
 
+    bool keep_running = true;
     int result = 0;
     epoll_event events[64];
-    while (running_.load()) {
+    while (keep_running) {
       const int count =
-          epoll_wait(epoll_fd_.get(), events, 64, -1);
+          ::epoll_wait(epoll_fd.get(), events, 64, poll_timeout_ms);
       if (count < 0) {
         if (errno == EINTR) {
           continue;
@@ -366,113 +172,172 @@ struct Server::Impl final {
         result = -1;
         break;
       }
-      for (int index = 0; index < count; ++index) {
-        void* data = events[index].data.ptr;
-        const std::uint32_t ready = events[index].events;
-        if (data == &server_fd_) {
+
+      for (int index = 0; index < count && keep_running; ++index) {
+        const u64 data = events[index].data.u64;
+        const u32 special = static_cast<u32>(data);
+        const u32 ready = events[index].events;
+
+        if (data == event_data(listener_index, 0)) {
           if (accept_connections() == -1) {
             result = -1;
-            stop();
+            keep_running = false;
           }
           continue;
         }
-        if (data == &signal_fd_) {
+        if (data == event_data(signal_index, 0)) {
           signalfd_siginfo signal_info{};
-          while (read(signal_fd_.get(), &signal_info, sizeof(signal_info)) >
-                 0) {
-          }
-          stop();
+          while (::read(signal_fd.get(), &signal_info, sizeof(signal_info)) > 0) {}
+          keep_running = false;
           continue;
         }
-        if (data == &stop_fd_) {
-          std::uint64_t stop_value = 0;
-          while (read(stop_fd_.get(), &stop_value, sizeof(stop_value)) > 0) {
-          }
+        if (data == event_data(stop_index, 0)) {
+          u64 stop_value = 0;
+          while (::read(stop_fd.get(), &stop_value, sizeof(stop_value)) > 0) {}
+          keep_running = false;
           continue;
         }
 
-        auto* connection = static_cast<Connection*>(data);
-        if ((ready & (EPOLLERR | EPOLLHUP)) != 0) {
-          connection->state_ = ConnectionState::Closing;
+        const u32 generation = static_cast<u32>(data >> 32);
+        if (!pool_is_valid(&pool, special, generation)) {
+          continue;
         }
-        const bool was_reading =
-            connection->state_ == ConnectionState::Reading;
-        if (was_reading && (ready & (EPOLLIN | EPOLLRDHUP)) != 0) {
-          read_connection(*connection);
-        }
-        if (connection->state_ == ConnectionState::Writing &&
-            (ready & EPOLLOUT) != 0) {
-          const int sent = write_connection(*connection);
-          if (sent != 0) {
-            connection->state_ = ConnectionState::Closing;
-          }
-        }
-        if (was_reading && connection->state_ == ConnectionState::Writing) {
-          epoll_event write_event{};
-          write_event.events = EPOLLOUT | EPOLLET | EPOLLRDHUP;
-          write_event.data.ptr = connection;
-          if (epoll_ctl(epoll_fd_.get(), EPOLL_CTL_MOD, connection->fd(),
-                        &write_event) == -1) {
-            connection->state_ = ConnectionState::Closing;
-          }
-        }
-        if (connection->state_ == ConnectionState::Closing) {
-          close_connection(*connection);
-        }
-        if (!running_.load()) {
-          break;
-        }
+        handle_connection_event(special, &pool.slots[special], ready);
+      }
+
+      u64 now = 0;
+      if (!monotonic_ms(&now)) {
+        result = -1;
+        keep_running = false;
+      } else {
+        expire_inactive_connections(now);
       }
     }
-    connections_.clear();
-    epoll_fd_.reset();
+
+    close_connections();
+    epoll_fd.reset();
     return result;
   }
 
-  int accept_connections() {
+  void handle_connection_event(u32 idx, connection_slot* slot,
+                               u32 events) noexcept {
+    const bool hangup = (events & EPOLLHUP) != 0;
+    if ((events & EPOLLERR) != 0) {
+      slot->state = connection_state::closing;
+    }
+
+    if (slot->state == connection_state::reading &&
+        (events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0) {
+      read_connection(slot);
+    }
+    if (slot->state == connection_state::writing &&
+        ((events & EPOLLOUT) != 0 || hangup)) {
+      const int result = write_connection(slot);
+      if (result != 0 || hangup) {
+        slot->state = connection_state::closing;
+      }
+    }
+    if (hangup && slot->state == connection_state::reading) {
+      slot->state = connection_state::closing;
+    }
+
+    if (slot->state == connection_state::closing) {
+      close_connection(idx, slot);
+    } else if (slot->state == connection_state::writing) {
+      watch_writable(idx, slot);
+    }
+  }
+
+  void watch_writable(u32 idx, connection_slot* slot) noexcept {
+    epoll_event event{};
+    event.events = EPOLLOUT | EPOLLET | EPOLLRDHUP;
+    event.data.u64 = event_data(idx, slot->generation);
+    if (::epoll_ctl(epoll_fd.get(), EPOLL_CTL_MOD, slot->fd, &event) == -1) {
+      close_connection(idx, slot);
+    }
+  }
+
+  void close_connections() noexcept {
+    for (u32 idx = 0; idx < pool.capacity; ++idx) {
+      connection_slot* slot = &pool.slots[idx];
+      if (slot->fd >= 0) {
+        close_connection(idx, slot);
+      }
+    }
+  }
+
+  void expire_inactive_connections(u64 now) noexcept {
+    for (u32 idx = 0; idx < pool.capacity; ++idx) {
+      connection_slot* slot = &pool.slots[idx];
+      if (slot->fd >= 0 && slot->state != connection_state::closing &&
+          now >= slot->last_activity_ms &&
+          now - slot->last_activity_ms >= connection_timeout_ms) {
+        close_connection(idx, slot);
+      }
+    }
+  }
+
+  void stop() noexcept {
+    if (stop_fd.get() < 0) {
+      return;
+    }
+
+    const u64 value = 1;
+    ssize written = 0;
+    do {
+      written = ::write(stop_fd.get(), &value, sizeof(value));
+    } while (written < 0 && errno == EINTR);
+    if (written < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+      return;
+    }
+  }
+
+  int accept_connections() noexcept {
     for (;;) {
       sockaddr_in address{};
       socklen_t address_size = sizeof(address);
-      UniqueFd client_fd(
-          accept(server_fd_.get(), reinterpret_cast<sockaddr*>(&address),
-                 &address_size));
-      if (client_fd.get() < 0) {
+      fd accepted(::accept4(server_fd.get(),
+                            reinterpret_cast<sockaddr*>(&address),
+                            &address_size, SOCK_NONBLOCK | SOCK_CLOEXEC));
+      if (accepted.get() < 0) {
         if (errno == EINTR) {
           continue;
         }
         return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
       }
-      if (set_nonblocking(client_fd.get()) == -1) {
-        continue;
+      u64 accepted_at = 0;
+      if (!monotonic_ms(&accepted_at)) {
+        return -1;
       }
 
-      connections_.emplace_back(std::move(client_fd));
-      Connection& connection = connections_.back();
-      if (!connection.initialize()) {
-        connections_.pop_back();
+      u32 index = 0;
+      if (!pool_acquire(&pool, accepted.get(), &index)) {
         continue;
       }
+      accepted.release();
+      connection_slot* slot = &pool.slots[index];
+      slot->last_activity_ms = accepted_at;
+
       epoll_event event{};
       event.events = EPOLLIN | EPOLLET | EPOLLRDHUP;
-      event.data.ptr = &connection;
-      if (epoll_ctl(epoll_fd_.get(), EPOLL_CTL_ADD, connection.fd(), &event) ==
-          -1) {
-        close_connection(connection);
+      event.data.u64 = event_data(index, slot->generation);
+      if (::epoll_ctl(epoll_fd.get(), EPOLL_CTL_ADD, slot->fd, &event) == -1) {
+        close_connection(index, slot);
       }
     }
   }
 
-  void read_connection(Connection& connection) {
+  void read_connection(connection_slot* slot) noexcept {
     for (;;) {
-      const std::size_t available =
-          kRequestCapacity - 1 - connection.request_size_;
+      const size available = slot->request.capacity - slot->request.length;
       if (available == 0) {
-        connection.state_ = ConnectionState::Closing;
+        slot->state = connection_state::closing;
         return;
       }
-      const ssize_t received =
-          recv(connection.fd(),
-               connection.request_ + connection.request_size_, available, 0);
+
+      const ssize received = ::recv(
+          slot->fd, slot->request.data + slot->request.length,
+          available, 0);
       if (received < 0) {
         if (errno == EINTR) {
           continue;
@@ -480,31 +345,38 @@ struct Server::Impl final {
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
           return;
         }
-        connection.state_ = ConnectionState::Closing;
+        slot->state = connection_state::closing;
         return;
       }
       if (received == 0) {
-        connection.state_ = ConnectionState::Closing;
+        slot->state = connection_state::closing;
         return;
       }
-      connection.request_size_ += static_cast<std::size_t>(received);
-      if (request_is_complete(std::string_view(connection.request_,
-                                               connection.request_size_))) {
-        if (prepare_response(connection) == -1) {
-          connection.state_ = ConnectionState::Closing;
+
+      slot->request.length += static_cast<size>(received);
+
+      if (!monotonic_ms(&slot->last_activity_ms)) {
+        slot->state = connection_state::closing;
+        return;
+      }
+      if (request_complete(&slot->request)) {
+        if (!prepare_response(&slot->request, &slot->response)) {
+          slot->state = connection_state::closing;
+        } else {
+          slot->response_sent = 0;
+          slot->state = connection_state::writing;
         }
         return;
       }
     }
   }
 
-  int write_connection(Connection& connection) {
-    while (connection.response_sent_ < connection.response_size_) {
-      const ssize_t sent =
-          send(connection.fd(),
-               connection.response_ + connection.response_sent_,
-               connection.response_size_ - connection.response_sent_,
-               MSG_NOSIGNAL);
+  int write_connection(connection_slot* slot) noexcept {
+    while (slot->response_sent < slot->response.length) {
+      const size remaining = slot->response.length - slot->response_sent;
+      const ssize sent = ::send(
+          slot->fd, slot->response.data + slot->response_sent,
+          remaining, MSG_NOSIGNAL);
       if (sent < 0) {
         if (errno == EINTR) {
           continue;
@@ -517,40 +389,39 @@ struct Server::Impl final {
       if (sent == 0) {
         return -1;
       }
-      connection.response_sent_ += static_cast<std::size_t>(sent);
+      slot->response_sent += static_cast<size>(sent);
+      if (!monotonic_ms(&slot->last_activity_ms)) {
+        return -1;
+      }
     }
-    connection.arena_.reset();
     return 1;
   }
 
-  void close_connection(Connection& connection) {
-    if (epoll_fd_.get() >= 0) {
-      epoll_ctl(epoll_fd_.get(), EPOLL_CTL_DEL, connection.fd(), nullptr);
+  void close_connection(u32 index, connection_slot* slot) noexcept {
+    const int fd = slot->fd;
+    if (epoll_fd.get() >= 0) {
+      ::epoll_ctl(epoll_fd.get(), EPOLL_CTL_DEL, fd, nullptr);
     }
-    for (auto iterator = connections_.begin(); iterator != connections_.end();
-         ++iterator) {
-      if (&*iterator == &connection) {
-        connections_.erase(iterator);
-        return;
-      }
-    }
+    pool_release(&pool, index);
+    srvr::fd owner(fd);
   }
 
-  UniqueFd server_fd_;
-  UniqueFd epoll_fd_;
-  UniqueFd signal_fd_;
-  UniqueFd stop_fd_;
-  std::atomic_bool running_{false};
-  bool initialized_ = false;
-  std::list<Connection> connections_;
+  fd server_fd;
+  fd epoll_fd;
+  fd signal_fd;
+  fd stop_fd;
+  bool initialized;
+  connection_pool pool;
 };
 
-Server::Server() noexcept : impl_(new (std::nothrow) Impl) {}
+Server::Server() noexcept : impl_(nullptr) {
+  impl_ = new (std::nothrow) Impl;
+}
 
-Server::~Server() = default;
+Server::~Server() { delete impl_; }
 
 int Server::initialize(const char* config_path) {
-  if (!impl_) {
+  if (impl_ == nullptr) {
     errno = ENOMEM;
     return -1;
   }
@@ -558,7 +429,7 @@ int Server::initialize(const char* config_path) {
 }
 
 int Server::run() {
-  if (!impl_) {
+  if (impl_ == nullptr) {
     errno = ENOMEM;
     return -1;
   }
@@ -566,7 +437,7 @@ int Server::run() {
 }
 
 void Server::stop() noexcept {
-  if (impl_) {
+  if (impl_ != nullptr) {
     impl_->stop();
   }
 }

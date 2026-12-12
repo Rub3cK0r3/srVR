@@ -9,6 +9,7 @@ int main(int argc, char** argv) {
   sigset_t signals;
   sigemptyset(&signals);
   sigaddset(&signals, SIGINT);
+  sigaddset(&signals, SIGTERM);
   if (sigprocmask(SIG_BLOCK, &signals, nullptr) == -1) {
     std::perror("sigprocmask");
     return EXIT_FAILURE;
@@ -25,5 +26,9 @@ int main(int argc, char** argv) {
   }
 
   const int run_result = server.run();
-  return run_result == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  if (run_result == -1) {
+    std::perror("srvr::Server::run");
+    return EXIT_FAILURE;
+  }
+  return EXIT_SUCCESS;
 }

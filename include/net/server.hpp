@@ -1,11 +1,7 @@
 #ifndef SRVR_SERVER_HPP
 #define SRVR_SERVER_HPP
 
-#include <memory>
-
 namespace srvr {
-
-inline constexpr int kDefaultPort = 8080;
 
 class Server final {
  public:
@@ -23,7 +19,7 @@ class Server final {
 
  private:
   struct Impl;
-  std::unique_ptr<Impl> impl_;
+  Impl* impl_;
 };
 
 }  // namespace srvr

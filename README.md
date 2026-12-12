@@ -67,5 +67,4 @@ full header grammar, support request bodies, keep-alive, or multiple requests
 per connection. Other paths/methods currently receive 404. Treat those as
 known limits, not hidden features.
 
-No throughput or latency numbers are claimed. Measure them with a repeatable
-workload before making performance claims.
+![srVR Live Demo](usage.png)
